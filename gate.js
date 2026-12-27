@@ -1,16 +1,16 @@
 (() => {
-  const SESSION_KEY = 'mycoincheck-preview-bundle-v1';
+  // Keep the decrypted guide and the archive key in memory only.
   const LANG_KEY = 'mycoincheck-landing-lang';
 
   const COPY = {
     ko: {
       brandSub: '비공개 프리뷰',
-      title: '비공개 프리뷰 액세스',
-      desc: '안내 페이지와 설치 가이드는 공유받은 액세스 패스워드를 입력해야 브라우저에서 복호화되어 표시됩니다.',
+      title: 'MyCoincheck 다운로드',
+      desc: '공유받은 암호를 입력하면 앱 다운로드와 설치 안내를 볼 수 있습니다.',
       pwLabel: '액세스 패스워드',
       pwPlaceholder: '패스워드 입력',
       pwToggleAria: '패스워드 표시 전환',
-      submit: 'ACCESS',
+      submit: '열기',
       unlocking: '복호화 중...',
       errWrong: '패스워드가 올바르지 않습니다. 다시 확인해 주세요.',
       errFetch: '암호화된 페이로드(./payload.enc.json)를 불러오지 못했습니다.',
@@ -18,12 +18,12 @@
     },
     ja: {
       brandSub: '非公開プレビュー',
-      title: '非公開プレビューアクセス',
-      desc: '案内ページと導入ガイドは、共有されたアクセスパスワードを入力するとブラウザ内で復号されて表示されます。',
+      title: 'アプリのダウンロード',
+      desc: '共有されたパスワードを入力すると、アプリのダウンロードとインストール手順を確認できます。',
       pwLabel: 'アクセスパスワード',
       pwPlaceholder: 'パスワードを入力',
       pwToggleAria: 'パスワード表示を切替',
-      submit: 'ACCESS',
+      submit: '開く',
       unlocking: '復号中...',
       errWrong: 'パスワードが正しくありません。もう一度ご確認ください。',
       errFetch: '暗号化データ(./payload.enc.json)の読み込みに失敗しました。',
@@ -40,7 +40,7 @@
       const saved = localStorage.getItem(LANG_KEY);
       if (saved === 'ja' || saved === 'ko') return saved;
     } catch {}
-    return 'ko';
+    return 'ja';
   }
 
   let lang = detectLang();
@@ -126,7 +126,56 @@
     return JSON.parse(jsonText);
   }
 
+  function bindDownloads(root, archive, signal) {
+    let pending = false;
+    const status = $('download-status');
+    const messages = {
+      ja: ['ダウンロード中…', 'ZIP ファイルの保存を開始しました。', 'ダウンロードに失敗しました。もう一度お試しください。'],
+      ko: ['다운로드 중…', 'ZIP 파일 저장을 요청했습니다.', '다운로드에 실패했습니다. 다시 시도해 주세요.']
+    };
+    const report = index => {
+      status.hidden = false;
+      status.textContent = messages[document.documentElement.lang][index];
+    };
+    async function download(event) {
+      event.preventDefault();
+      if (pending) return;
+      pending = true;
+      report(0);
+      status.scrollIntoView({ block: 'center' });
+      try {
+        const res = await fetch('./app.enc?v=' + archive.sha256, { signal });
+        if (!res.ok) throw new Error('Download failed');
+        const key = await crypto.subtle.importKey('raw', b64ToBytes(archive.key), 'AES-GCM', false, ['decrypt']);
+        const data = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: b64ToBytes(archive.iv) }, key, await res.arrayBuffer()
+        );
+        if (signal.aborted) return;
+        const url = URL.createObjectURL(new Blob([data], { type: 'application/zip' }));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = archive.name;
+        root.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        report(1);
+      } catch {
+        if (!signal.aborted) {
+          report(2);
+          status.scrollIntoView({ block: 'center' });
+        }
+      } finally {
+        pending = false;
+      }
+    }
+    for (const link of root.querySelectorAll('a[href="#download"]')) {
+      link.addEventListener('click', download, { signal });
+    }
+  }
+
   function mountBundle(bundle) {
+    const downloads = new AbortController();
     document.body.classList.remove('is-locked');
     document.body.classList.add('is-unlocked');
     $('gate-shell').hidden = true;
@@ -144,7 +193,9 @@
     window.__MYCC_ASSETS__ = bundle.assets || {};
     window.__MYCC_IS_PUBLIC__ = false;
     window.__MYCC_LOCK__ = () => {
-      try { sessionStorage.removeItem(SESSION_KEY); } catch {}
+      downloads.abort();
+      delete window.__MYCC_ASSETS__;
+      delete window.__MYCC_LOCK__;
       if (injectedStyleEl) {
         injectedStyleEl.remove();
         injectedStyleEl = null;
@@ -164,6 +215,7 @@
     try {
       const boot = new Function(bundle.js || '');
       boot();
+      if (bundle.download) bindDownloads(root, bundle.download, downloads.signal);
     } catch {
       window.__MYCC_LOCK__();
       showError('errWrong');
@@ -209,9 +261,9 @@
         showError(err && err.message === 'NO_CRYPTO' ? 'errCrypto' : 'errWrong');
         return;
       }
-      try {
-        sessionStorage.setItem(SESSION_KEY, JSON.stringify(bundle));
-      } catch {}
+      $('gate-password').value = '';
+      $('gate-password').type = 'password';
+      $('gate-pw-toggle').setAttribute('aria-pressed', 'false');
       mountBundle(bundle);
     } catch {
       showError('errFetch');
@@ -223,15 +275,5 @@
   });
 
   applyLang(lang);
-
-  try {
-    const cached = sessionStorage.getItem(SESSION_KEY);
-    if (cached) {
-      const parsed = JSON.parse(cached);
-      if (parsed && parsed.html && parsed.js) {
-        mountBundle(parsed);
-        return;
-      }
-    }
-  } catch {}
+  window.addEventListener('pagehide', () => window.__MYCC_LOCK__?.());
 })();
